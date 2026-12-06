@@ -2,14 +2,6 @@
  * Taipei Digital Twin - Backend API
  * Express + Supabase (PostgreSQL)
  * 部署到 Render.com
- *
- * 環境變數：
- *   SUPABASE_URL   專案網址
- *   SUPABASE_KEY   Supabase「secret key」(sb_secret_...)，不要用 publishable key
- *   ADMIN_KEY      後台管理密碼（自己訂一組長一點的）
- *   TDX_CLIENT_ID / TDX_CLIENT_SECRET   TDX 金鑰（公車用，只放在這裡）
- *   PUBLIC_URL     （選填）分享連結的網址，例如 https://tpdgt.onrender.com
- *   PORT           Render 會自動給
  */
 require('dotenv').config();
 const crypto  = require('crypto');
@@ -22,15 +14,36 @@ const PORT = process.env.PORT || 3000;
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
-app.set('trust proxy', 1);   // Render 在 proxy 後面，限流才抓得到真實 IP
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '100kb' }));
+
+// ============================================================
+// 高併發記憶體快取（減少多人同時使用時的外部 API 與 DB 負擔）
+// ============================================================
+const memCache = new Map();
+function getCache(key) {
+  const hit = memCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.exp) {
+    memCache.delete(key);
+    return null;
+  }
+  return hit.val;
+}
+function setCache(key, val, ttlMs) {
+  if (memCache.size > 500) {
+    const firstKey = memCache.keys().next().value;
+    memCache.delete(firstKey);
+  }
+  memCache.set(key, { val, exp: Date.now() + ttlMs });
+}
 
 // ============================================================
 // 共用工具
 // ============================================================
 const UUID_RE   = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DEVICE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const DEVICE_RE = /^[A-Za-z0-9_.:-]{16,80}$/;
 
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 
@@ -39,7 +52,6 @@ function serverError(res, e, where) {
   return fail(res, 500, 'Server error');
 }
 
-// 管理員驗證：標頭帶 x-admin-key
 function requireAdmin(req, res, next) {
   const want = process.env.ADMIN_KEY || '';
   if (!want) return fail(res, 503, 'ADMIN_KEY is not configured on the server');
@@ -51,7 +63,6 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-// 使用者識別：App 第一次開啟時產生的 device id，標頭帶 x-device-id
 function getDeviceId(req) {
   const v = (req.get('x-device-id') || '').trim();
   return DEVICE_RE.test(v) ? v : null;
@@ -67,17 +78,205 @@ function requireDevice(req, res, next) {
 const cleanText = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
 // ============================================================
-// 健康檢查（UptimeRobot 會 ping 這個）
+// 健康檢查
 // ============================================================
 app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'Taipei Digital Twin API', time: new Date().toISOString() });
 });
 
 // ============================================================
+// 真實 Google 帳戶登入驗證 + 讀取永久 KNN 偏好向量
+// ============================================================
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const { accessToken, idToken } = req.body || {};
+    if (!accessToken && !idToken) {
+      return fail(res, 400, 'Missing Google token');
+    }
+
+    let googleUser = null;
+
+    if (accessToken) {
+      const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!infoRes.ok) return fail(res, 401, 'Invalid Google access token');
+      const info = await infoRes.json();
+      googleUser = {
+        sub: info.sub,
+        email: info.email,
+        name: info.name || info.email?.split('@')[0] || 'Google 玩家',
+        picture: info.picture || '',
+      };
+    } else if (idToken) {
+      const tokenRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+      );
+      if (!tokenRes.ok) return fail(res, 401, 'Invalid Google ID token');
+      const info = await tokenRes.json();
+      googleUser = {
+        sub: info.sub,
+        email: info.email,
+        name: info.name || info.email?.split('@')[0] || 'Google 玩家',
+        picture: info.picture || '',
+      };
+    }
+
+    if (!googleUser?.sub) {
+      return fail(res, 401, 'Unable to verify Google profile');
+    }
+
+    // 先查詢該 Google 帳號是否已有永久 KNN 紀錄
+    const { data: existingUser } = await supabase
+      .from('app_users')
+      .select('*')
+      .eq('google_sub', googleUser.sub)
+      .maybeSingle();
+
+    const userPayload = {
+      google_sub: googleUser.sub,
+      email: googleUser.email,
+      display_name: googleUser.name,
+      avatar_url: googleUser.picture,
+      last_login_at: new Date().toISOString(),
+    };
+
+    const { data: savedUser } = await supabase
+      .from('app_users')
+      .upsert(userPayload, { onConflict: 'google_sub' })
+      .select()
+      .maybeSingle();
+
+    return res.json({
+      success: true,
+      user: {
+        id: savedUser?.id || existingUser?.id || `google_${googleUser.sub}`,
+        google_sub: googleUser.sub,
+        email: googleUser.email,
+        name: googleUser.name,
+        avatar: googleUser.picture,
+        knn_prefs: savedUser?.knn_prefs || existingUser?.knn_prefs || {},
+        swipe_count: savedUser?.swipe_count || existingUser?.swipe_count || 0,
+        visit_history: savedUser?.visit_history || existingUser?.visit_history || [],
+        provider: 'google',
+      },
+    });
+  } catch (e) {
+    serverError(res, e, 'POST /api/auth/google');
+  }
+});
+
+// ============================================================
+// 永久儲存使用者的 KNN 偏好權重與足跡（跨裝置雲端同步）
+// ============================================================
+app.post('/api/user/knn-sync', async (req, res) => {
+  try {
+    const { google_sub, knn_prefs, swipe_count, visit_history } = req.body || {};
+    if (!google_sub || typeof google_sub !== 'string') {
+      return fail(res, 400, 'Missing google_sub');
+    }
+
+    const updates = {
+      last_login_at: new Date().toISOString(),
+    };
+    if (knn_prefs && typeof knn_prefs === 'object') {
+      updates.knn_prefs = knn_prefs;
+    }
+    if (typeof swipe_count === 'number') {
+      updates.swipe_count = swipe_count;
+    }
+    if (Array.isArray(visit_history)) {
+      updates.visit_history = visit_history.slice(0, 50);
+    }
+
+    const { data, error } = await supabase
+      .from('app_users')
+      .update(updates)
+      .eq('google_sub', google_sub)
+      .select('id, knn_prefs, swipe_count')
+      .maybeSingle();
+
+    if (error) throw error;
+    return res.json({ success: true, data });
+  } catch (e) {
+    serverError(res, e, 'POST /api/user/knn-sync');
+  }
+});
+
+// ============================================================
+// 台灣地標與地址即時搜尋（含 10 分鐘快取）
+// ============================================================
+app.get('/api/geocode', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const lat = Number(req.query.lat) || 25.0478;
+  const lng = Number(req.query.lng) || 121.5170;
+  if (!q) return res.json({ success: true, data: [] });
+
+  const cacheKey = `geo:${q.toLowerCase()}:${lat.toFixed(2)},${lng.toFixed(2)}`;
+  const cached = getCache(cacheKey);
+  if (cached) return res.json({ success: true, data: cached });
+
+  try {
+    const tomtomKey = process.env.TOMTOM_API_KEY;
+    if (tomtomKey) {
+      const url =
+        `https://api.tomtom.com/search/2/search/${encodeURIComponent(q)}.json` +
+        `?key=${encodeURIComponent(tomtomKey)}` +
+        `&countrySet=TW&language=zh-TW&limit=6&lat=${lat}&lon=${lng}&radius=50000`;
+      const r = await fetch(url);
+      if (r.ok) {
+        const j = await r.json();
+        const results = (j.results || [])
+          .map((item, idx) => {
+            const name = item.poi?.name || item.address?.freeformAddress || q;
+            const addr = String(item.address?.freeformAddress || name)
+              .replace(/^台灣\s*,?\s*/, '')
+              .trim();
+            return {
+              id: `tt-${item.id || idx}`,
+              name,
+              fullAddress: addr.startsWith(name) ? addr : `${name} · ${addr}`,
+              lat: Number(item.position?.lat),
+              lng: Number(item.position?.lon),
+            };
+          })
+          .filter((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng));
+
+        if (results.length > 0) {
+          setCache(cacheKey, results, 10 * 60 * 1000);
+          return res.json({ success: true, data: results });
+        }
+      }
+    }
+
+    const nomUrl =
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=tw&accept-language=zh-TW&limit=6&q=${encodeURIComponent(q)}`;
+    const nr = await fetch(nomUrl, { headers: { 'User-Agent': 'TaipeiDigitalTwin/1.0' } });
+    const nj = nr.ok ? await nr.json() : [];
+    const fallback = (Array.isArray(nj) ? nj : [])
+      .map((item, idx) => {
+        const parts = String(item.display_name || q).split(',').map((s) => s.trim());
+        return {
+          id: `nom-${item.place_id || idx}`,
+          name: parts[0] || q,
+          fullAddress: parts.slice(0, 3).join(' '),
+          lat: Number(item.lat),
+          lng: Number(item.lon),
+        };
+      })
+      .filter((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng));
+
+    setCache(cacheKey, fallback, 10 * 60 * 1000);
+    return res.json({ success: true, data: fallback });
+  } catch (e) {
+    console.error('[GET /api/geocode]', e);
+    return res.json({ success: true, data: [] });
+  }
+});
+
+// ============================================================
 // 活動 Events（讀取公開；新增 / 修改 / 刪除需要管理員）
 // ============================================================
-
-// GET /api/events
 app.get('/api/events', async (req, res) => {
   try {
     let query = supabase.from('events').select('*').order('created_at', { ascending: false });
@@ -98,7 +297,6 @@ app.get('/api/events', async (req, res) => {
   }
 });
 
-// GET /api/events/:id
 app.get('/api/events/:id', async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -110,7 +308,6 @@ app.get('/api/events/:id', async (req, res) => {
   }
 });
 
-// POST /api/events
 app.post('/api/events', requireAdmin, async (req, res) => {
   try {
     const { title, description, location, lat, lng, time, tags, image } = req.body;
@@ -137,7 +334,6 @@ app.post('/api/events', requireAdmin, async (req, res) => {
   }
 });
 
-// PUT /api/events/:id
 app.put('/api/events/:id', requireAdmin, async (req, res) => {
   try {
     const updates = { ...req.body, updated_at: new Date().toISOString() };
@@ -157,7 +353,6 @@ app.put('/api/events/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/events/:id/toggle
 app.patch('/api/events/:id/toggle', requireAdmin, async (req, res) => {
   try {
     const { data: current, error: fetchErr } = await supabase
@@ -175,7 +370,6 @@ app.patch('/api/events/:id/toggle', requireAdmin, async (req, res) => {
   }
 });
 
-// DELETE /api/events/:id
 app.delete('/api/events/:id', requireAdmin, async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -188,12 +382,204 @@ app.delete('/api/events/:id', requireAdmin, async (req, res) => {
 });
 
 // ============================================================
+// 周邊真實景點與美食（已修復純 JS 語法 + 5 分鐘熱點記憶體快取）
+// ============================================================
+app.get('/api/nearby-places', async (req, res) => {
+  try {
+    const lat = parseFloat(req.query.lat) || 25.0478;
+    const lng = parseFloat(req.query.lng) || 121.5170;
+    const category = req.query.category || 'spot';
+
+    const gridCacheKey = `places:${category}:${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const memHit = getCache(gridCacheKey);
+    if (memHit) {
+      return res.json({ source: 'memory_cache', places: memHit });
+    }
+
+    const SUPABASE_URL = process.env.SUPABASE_URL;
+    const SUPABASE_KEY =
+      process.env.SUPABASE_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY;
+    const TOMTOM_KEY = process.env.TOMTOM_API_KEY;
+
+    const calcDistKm = (lat1, lon1, lat2, lon2) => {
+      const toRad = (deg) => (deg * Math.PI) / 180;
+      const R = 6371;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    };
+
+    const sbHeaders = SUPABASE_KEY
+      ? {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        }
+      : null;
+
+    let nearbyCached = [];
+    if (SUPABASE_URL && sbHeaders) {
+      const cacheRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/taiwan_places?select=*&category=eq.${category}&rating=gte.4.0`,
+        { headers: sbHeaders }
+      ).catch(() => null);
+      const existing = cacheRes && cacheRes.ok ? await cacheRes.json() : [];
+      nearbyCached = (Array.isArray(existing) ? existing : [])
+        .map((row) => ({
+          ...row,
+          distance_km: Number(calcDistKm(lat, lng, Number(row.lat), Number(row.lng)).toFixed(1)),
+        }))
+        .filter((row) => row.distance_km <= 3.5)
+        .sort((a, b) => a.distance_km - b.distance_km);
+
+      if (nearbyCached.length >= 6) {
+        setCache(gridCacheKey, nearbyCached, 5 * 60 * 1000);
+        return res.json({ source: 'supabase_cache', places: nearbyCached });
+      }
+    }
+
+    const newRows = [];
+
+    if (TOMTOM_KEY) {
+      const categorySet =
+        category === 'food'
+          ? '7315,9376'
+          : '7376,7317,9362,7318,7332';
+
+      const ttUrl = `https://api.tomtom.com/search/2/nearbySearch/.json?key=${encodeURIComponent(
+        TOMTOM_KEY
+      )}&lat=${lat}&lon=${lng}&radius=3500&limit=20&categorySet=${categorySet}&language=zh-TW`;
+      const ttRes = await fetch(ttUrl).catch(() => null);
+      if (ttRes && ttRes.ok) {
+        const ttJson = await ttRes.json();
+        const results = ttJson.results || [];
+        results.forEach((item) => {
+          const poi = item.poi || {};
+          const addrObj = item.address || {};
+          const pos = item.position || {};
+          const title = String(poi.name || '').trim();
+          if (!title || pos.lat == null || pos.lon == null) return;
+
+          const district =
+            addrObj.municipalitySubdivision || addrObj.municipality || '大台北地區';
+          const freeform = String(addrObj.freeformAddress || '')
+            .replace(/^台灣\s*/, '')
+            .trim();
+          const phone = String(poi.phone || '').trim();
+          const catLabel =
+            Array.isArray(poi.categories) && poi.categories[0]
+              ? poi.categories[0]
+              : category === 'food'
+              ? '在地餐飲'
+              : '特色地標';
+
+          const isIndoor =
+            category === 'food' || /(館|中心|餐廳|咖啡|百貨|劇院)/.test(title);
+
+          let hash = 0;
+          for (let i = 0; i < title.length; i++) {
+            hash = (hash * 31 + title.charCodeAt(i)) >>> 0;
+          }
+
+          newRows.push({
+            id: `tt-${item.id}`,
+            title,
+            category,
+            environment: isIndoor ? 'indoor' : 'outdoor',
+            rating: Number((4.1 + ((hash % 8) / 10)).toFixed(1)),
+            district,
+            full_address: freeform || district,
+            lat: Number(pos.lat),
+            lng: Number(pos.lon),
+            image_url: '',
+            tags: [catLabel.slice(0, 8), district.slice(0, 6), isIndoor ? '室內推薦' : '戶外景點'],
+            description: phone
+              ? `分類：${catLabel} · 地址：${freeform || district} · 電話：${phone}`
+              : `分類：${catLabel} · 地址：${freeform || district}`,
+            opening_hours: phone,
+          });
+        });
+      }
+    }
+
+    if (nearbyCached.length + newRows.length < 4) {
+      const ovFilter =
+        category === 'food'
+          ? 'node["amenity"~"restaurant|cafe|fast_food"]["name"](around:2500,' + lat + ',' + lng + ');'
+          : 'node["tourism"~"attraction|museum|viewpoint|gallery"]["name"](around:3000,' + lat + ',' + lng + ');way["leisure"="park"]["name"](around:2500,' + lat + ',' + lng + ');';
+      const ovQuery = `[out:json][timeout:8];(${ovFilter});out center 15;`;
+      const ovRes = await fetch('https://overpass-api.de/api/interpreter', {
+        method: 'POST',
+        body: ovQuery,
+      }).catch(() => null);
+      if (ovRes && ovRes.ok) {
+        const ovJson = await ovRes.json().catch(() => ({ elements: [] }));
+        for (const el of ovJson.elements || []) {
+          const name = el.tags?.name;
+          const eLat = el.lat ?? el.center?.lat;
+          const eLng = el.lon ?? el.center?.lon;
+          if (!name || eLat == null || eLng == null) continue;
+          const addr = el.tags?.['addr:street']
+            ? `${el.tags['addr:district'] || ''}${el.tags['addr:street']}${el.tags['addr:housenumber'] || ''}`
+            : '大台北地區';
+          newRows.push({
+            id: `osm-${el.id}`,
+            title: name,
+            category,
+            environment: category === 'food' ? 'indoor' : 'outdoor',
+            rating: 4.3,
+            district: el.tags?.['addr:district'] || '大台北地區',
+            full_address: addr,
+            lat: Number(eLat),
+            lng: Number(eLng),
+            image_url: '',
+            tags: [category === 'food' ? '在地美食' : '在地景點', '地圖實景'],
+            description: `地址：${addr}`,
+            opening_hours: el.tags?.opening_hours || '',
+          });
+        }
+      }
+    }
+
+    if (newRows.length > 0 && SUPABASE_URL && sbHeaders) {
+      await fetch(`${SUPABASE_URL}/rest/v1/taiwan_places`, {
+        method: 'POST',
+        headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+        body: JSON.stringify(newRows),
+      }).catch(() => {});
+    }
+
+    const seen = new Set();
+    const merged = [...nearbyCached, ...newRows]
+      .filter((row) => {
+        if (!row.title || seen.has(row.title)) return false;
+        seen.add(row.title);
+        return true;
+      })
+      .map((row) => ({
+        ...row,
+        distance_km: Number(calcDistKm(lat, lng, Number(row.lat), Number(row.lng)).toFixed(1)),
+      }))
+      .sort((a, b) => a.distance_km - b.distance_km);
+
+    setCache(gridCacheKey, merged, 5 * 60 * 1000);
+    res.json({ source: 'live_places', places: merged });
+  } catch (err) {
+    console.error('nearby-places error:', err);
+    res.status(500).json({ error: err.message, places: [] });
+  }
+});
+
+// ============================================================
 // 組隊 Meetups（使用者發起 → 管理員審核 → 大家 +1）
 // ============================================================
-
 const MEETUP_SELECT = '*, meetup_members(count)';
 
-// 把資料列轉成給 App 的格式（不回傳 host_id）
 function toPublicMeetup(row, deviceId, joinedIds) {
   const { host_id, meetup_members, ...rest } = row;
   return {
@@ -212,159 +598,7 @@ async function getJoinedIds(deviceId, meetupIds) {
   if (error) throw error;
   return new Set((data || []).map(r => r.meetup_id));
 }
-// 動態抓取周邊真實地點並自動快取至 Supabase
-app.get('/api/nearby-places', async (req, res) => {
-  try {
-    const lat = parseFloat(req.query.lat) || 25.0478;
-    const lng = parseFloat(req.query.lng) || 121.5170;
-    const category = req.query.category || 'spot'; // 'spot' | 'food' | 'event'
 
-    const SUPABASE_URL = process.env.SUPABASE_URL;
-    const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
-    const TOMTOM_KEY = process.env.TOMTOM_API_KEY;
-
-    const calcDistKm = (lat1, lon1, lat2, lon2) => {
-      const toRad = (deg) => (deg * Math.PI) / 180;
-      const R = 6371;
-      const dLat = toRad(lat2 - lat1);
-      const dLon = toRad(lon2 - lon1);
-      const a =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    };
-
-    const sbHeaders = {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
-      'Content-Type': 'application/json',
-    };
-
-    // 1. 先查 Supabase taiwan_places 是否已有此座標半徑 2km 內的快取
-    const cacheRes = await fetch(
-      `${SUPABASE_URL}/rest/v1/taiwan_places?select=*&category=eq.${category}&rating=gte.4.0`,
-      { headers: sbHeaders }
-    );
-    const existing = cacheRes.ok ? await cacheRes.json() : [];
-    const nearbyCached = existing
-      .map((row) => ({
-        ...row,
-        distance_km: Number(calcDistKm(lat, lng, Number(row.lat), Number(row.lng)).toFixed(1)),
-      }))
-      .filter((row) => row.distance_km <= 2.5)
-      .sort((a, b) => a.distance_km - b.distance_km);
-
-    if (nearbyCached.length >= 6 || !TOMTOM_KEY) {
-      return res.json({ source: 'supabase_cache', places: nearbyCached });
-    }
-
-    // 2. 若資料庫尚無此區域資料，向 TomTom Search API 動態抓店
-    const categorySet =
-      category === 'food'
-        ? '7315,9376'
-        : category === 'event'
-        ? '7318,7317'
-        : '7376,7317,9362';
-
-    const ttUrl = `https://api.tomtom.com/search/2/nearbySearch/.json?key=${TOMTOM_KEY}&lat=${lat}&lon=${lng}&radius=2500&limit=20&categorySet=${categorySet}&language=zh-TW`;
-    const ttRes = await fetch(ttUrl);
-    if (!ttRes.ok) {
-      return res.json({ source: 'tomtom_fallback', places: nearbyCached });
-    }
-
-    const ttJson = await ttRes.json();
-    const results = ttJson.results || [];
-
-    const photoMap = {
-      food: [
-        'https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=800&q=80',
-        'https://images.unsplash.com/photo-1504674900247-0877df9cc836?auto=format&fit=crop&w=800&q=80',
-        'https://images.unsplash.com/photo-1509042239860-f550ce710b93?auto=format&fit=crop&w=800&q=80',
-      ],
-      spot: [
-        'https://images.unsplash.com/photo-1552993873-0dd1110e025f?auto=format&fit=crop&w=800&q=80',
-        'https://images.unsplash.com/photo-1571474004502-c1def214ac6d?auto=format&fit=crop&w=800&q=80',
-        'https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1?auto=format&fit=crop&w=800&q=80',
-      ],
-      event: [
-        'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-        'https://images.unsplash.com/photo-1536924940846-227afb31e2a5?auto=format&fit=crop&w=800&q=80',
-      ],
-    };
-    const photos = photoMap[category] || photoMap.spot;
-
-    const newRows = [];
-    results.forEach((item, idx) => {
-      const poi = item.poi || {};
-      const addrObj = item.address || {};
-      const pos = item.position || {};
-      const title = String(poi.name || '').trim();
-      if (!title || pos.lat == null || pos.lon == null) return;
-
-      const district =
-        addrObj.municipalitySubdivision || addrObj.municipality || '大台北地區';
-      const freeform = String(addrObj.freeformAddress || '')
-        .replace(/^台灣\s*/, '')
-        .trim();
-      const phone = String(poi.phone || '').trim();
-      const catLabel =
-        Array.isArray(poi.categories) && poi.categories[0]
-          ? poi.categories[0]
-          : category === 'food'
-          ? '在地餐飲'
-          : '特色地標';
-
-      const isIndoor =
-        category === 'food' ||
-        /(館|中心|餐廳|咖啡|百貨|劇院)/.test(title);
-
-      let hash = 0;
-      for (let i = 0; i < title.length; i++) {
-        hash = (hash * 31 + title.charCodeAt(i)) >>> 0;
-      }
-
-      newRows.push({
-        id: `tt-${item.id}`,
-        title,
-        category,
-        environment: isIndoor ? 'indoor' : 'outdoor',
-        rating: Number((4.1 + ((hash % 8) / 10)).toFixed(1)),
-        district,
-        full_address: freeform || district,
-        lat: Number(pos.lat),
-        lng: Number(pos.lon),
-        image_url: photos[idx % photos.length],
-        tags: [catLabel.slice(0, 8), district.slice(0, 6), isIndoor ? '室內推薦' : '戶外景點'],
-        description: phone
-          ? `分類：${catLabel} · 地址：${freeform || district} · 電話：${phone}`
-          : `分類：${catLabel} · 地址：${freeform || district}`,
-        opening_hours: phone,
-      });
-    });
-
-    // 自動寫入 Supabase 快取
-    if (newRows.length > 0) {
-      await fetch(`${SUPABASE_URL}/rest/v1/taiwan_places`, {
-        method: 'POST',
-        headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
-        body: JSON.stringify(newRows),
-      });
-    }
-
-    const merged = [...nearbyCached, ...newRows]
-      .map((row) => ({
-        ...row,
-        distance_km: Number(calcDistKm(lat, lng, Number(row.lat), Number(row.lng)).toFixed(1)),
-      }))
-      .sort((a, b) => a.distance_km - b.distance_km);
-
-    res.json({ source: 'tomtom_live_cached', places: merged });
-  } catch (err) {
-    console.error('nearby-places error:', err);
-    res.status(500).json({ error: err.message, places: [] });
-  }
-});
-// GET /api/meetups  已核准且還沒開始的組隊
 app.get('/api/meetups', async (req, res) => {
   try {
     const deviceId = getDeviceId(req);
@@ -381,7 +615,6 @@ app.get('/api/meetups', async (req, res) => {
   } catch (e) { serverError(res, e, 'GET /api/meetups'); }
 });
 
-// GET /api/meetups/mine  我發起的（含審核中、被拒絕）+ 我加入的
 app.get('/api/meetups/mine', requireDevice, async (req, res) => {
   try {
     const deviceId = req.deviceId;
@@ -406,7 +639,6 @@ app.get('/api/meetups/mine', requireDevice, async (req, res) => {
   } catch (e) { serverError(res, e, 'GET /api/meetups/mine'); }
 });
 
-// GET /api/meetups/:id  詳情 + 參加者名單
 app.get('/api/meetups/:id', async (req, res) => {
   try {
     if (!UUID_RE.test(req.params.id)) return fail(res, 404, 'Meetup not found');
@@ -432,7 +664,6 @@ app.get('/api/meetups/:id', async (req, res) => {
   } catch (e) { serverError(res, e, 'GET /api/meetups/:id'); }
 });
 
-// POST /api/meetups  發起組隊（送出後狀態 = pending，等管理員核准）
 app.post('/api/meetups', requireDevice, async (req, res) => {
   try {
     const b = req.body || {};
@@ -469,7 +700,6 @@ app.post('/api/meetups', requireDevice, async (req, res) => {
       .filter(Boolean)
       .slice(0, 5);
 
-    // 防洗版：同一支手機最多同時 3 筆待審核
     const { count, error: cErr } = await supabase
       .from('meetups').select('id', { count: 'exact', head: true })
       .eq('host_id', req.deviceId).eq('status', 'pending');
@@ -493,7 +723,6 @@ app.post('/api/meetups', requireDevice, async (req, res) => {
   } catch (e) { serverError(res, e, 'POST /api/meetups'); }
 });
 
-// POST /api/meetups/:id/join  +1
 app.post('/api/meetups/:id/join', requireDevice, async (req, res) => {
   try {
     if (!UUID_RE.test(req.params.id)) return fail(res, 404, 'Meetup not found');
@@ -519,7 +748,6 @@ app.post('/api/meetups/:id/join', requireDevice, async (req, res) => {
   } catch (e) { serverError(res, e, 'POST /api/meetups/:id/join'); }
 });
 
-// POST /api/meetups/:id/leave
 app.post('/api/meetups/:id/leave', requireDevice, async (req, res) => {
   try {
     if (!UUID_RE.test(req.params.id)) return fail(res, 404, 'Meetup not found');
@@ -541,7 +769,6 @@ app.post('/api/meetups/:id/leave', requireDevice, async (req, res) => {
   } catch (e) { serverError(res, e, 'POST /api/meetups/:id/leave'); }
 });
 
-// POST /api/meetups/:id/cancel  發起者取消
 app.post('/api/meetups/:id/cancel', requireDevice, async (req, res) => {
   try {
     if (!UUID_RE.test(req.params.id)) return fail(res, 404, 'Meetup not found');
@@ -561,8 +788,6 @@ app.post('/api/meetups/:id/cancel', requireDevice, async (req, res) => {
 // ============================================================
 // 組隊審核（管理員）
 // ============================================================
-
-// GET /api/admin/meetups?status=pending|approved|rejected|cancelled|all
 app.get('/api/admin/meetups', requireAdmin, async (req, res) => {
   try {
     const status = req.query.status || 'pending';
@@ -583,7 +808,6 @@ app.get('/api/admin/meetups', requireAdmin, async (req, res) => {
   } catch (e) { serverError(res, e, 'GET /api/admin/meetups'); }
 });
 
-// 審核動作共用：只允許從指定狀態轉換
 async function reviewMeetup(req, res, { from, to, reason }) {
   try {
     if (!UUID_RE.test(req.params.id)) return fail(res, 404, 'Meetup not found');
@@ -598,23 +822,20 @@ async function reviewMeetup(req, res, { from, to, reason }) {
   } catch (e) { serverError(res, e, `admin ${to}`); }
 }
 
-// PATCH /api/admin/meetups/:id/approve
 app.patch('/api/admin/meetups/:id/approve', requireAdmin, (req, res) =>
   reviewMeetup(req, res, { from: ['pending', 'rejected'], to: 'approved' }));
 
-// PATCH /api/admin/meetups/:id/reject   body: { reason }
 app.patch('/api/admin/meetups/:id/reject', requireAdmin, (req, res) =>
   reviewMeetup(req, res, {
     from: ['pending', 'approved'], to: 'rejected',
     reason: cleanText(req.body?.reason, 200) || null,
   }));
 
-// PATCH /api/admin/meetups/:id/cancel   下架已核准的組隊
 app.patch('/api/admin/meetups/:id/cancel', requireAdmin, (req, res) =>
   reviewMeetup(req, res, { from: ['approved'], to: 'cancelled' }));
 
 // ============================================================
-// 公車（TDX，後端統一輪詢快取）與行程分享
+// 公車與行程分享
 // ============================================================
 require('./bus')(app, { fail });
 require('./trips')(app, { supabase, fail, requireDevice, getDeviceId });

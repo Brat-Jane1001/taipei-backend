@@ -35,7 +35,7 @@
     }
     .card-header {
       padding: 16px 20px; border-bottom: 1px solid #f0f0f0;
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
     }
     .card-header h2 { font-size: 16px; font-weight: 600; }
 
@@ -155,109 +155,36 @@
     <!-- 登入 -->
     <div v-if="!adminKey" class="card login-box">
       <h2 style="font-size:18px">管理員登入</h2>
-      <input v-model="keyInput" type="password" placeholder="ADMIN_KEY" @keyup.enter="login" />
+      <input v-model="keyInput" type="password" placeholder="輸入 Render 設定的 ADMIN_KEY" @keyup.enter="login" />
       <button class="btn btn-primary" style="width:100%" @click="login">登入</button>
     </div>
 
     <template v-else>
     <div class="tabs">
-      <button class="tab" :class="{active: tab==='events'}" @click="tab='events'">🎯 活動 / 店家</button>
       <button class="tab" :class="{active: tab==='meetups'}" @click="tab='meetups'; fetchMeetups()">
         👥 組隊審核<span class="pill" v-if="pendingCount">{{ pendingCount }}</span>
+      </button>
+      <button class="tab" :class="{active: tab==='events'}" @click="tab='events'; fetchEvents()">
+        🎯 活動 / 店家
       </button>
       <button class="tab" style="margin-left:auto" @click="logout">登出</button>
     </div>
 
-    <div v-show="tab==='events'">
-
-    <!-- 統計卡片 -->
-    <div class="stats">
-      <div class="stat-card">
-        <div class="stat-num">{{ events.length }}</div>
-        <div class="stat-label">總活動數</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-num" style="color:#52c41a">{{ activeCount }}</div>
-        <div class="stat-label">啟用中</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-num" style="color:#ff4d4f">{{ inactiveCount }}</div>
-        <div class="stat-label">已停用</div>
-      </div>
-    </div>
-
-    <!-- 活動列表 -->
-    <div class="card">
-      <div class="card-header">
-        <h2>🎯 活動 / 店家管理</h2>
-        <button class="btn btn-primary" @click="openCreate">＋ 新增活動</button>
-      </div>
-
-      <div v-if="loading" class="loading">載入中...</div>
-
-      <div v-else-if="events.length === 0" class="empty">
-        還沒有任何活動，點擊「新增活動」開始！
-      </div>
-
-      <table v-else>
-        <thead>
-          <tr>
-            <th>活動名稱</th>
-            <th>位置</th>
-            <th>標籤</th>
-            <th>時間</th>
-            <th>狀態</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="ev in events" :key="ev.id">
-            <td>
-              <div style="font-weight:500">{{ ev.title }}</div>
-              <div style="color:#aaa;font-size:12px;margin-top:2px">{{ ev.description?.slice(0,40) }}...</div>
-            </td>
-            <td style="color:#888;font-size:13px">
-              📍 {{ ev.location }}<br>
-              <span style="font-size:11px">{{ ev.lat?.toFixed(4) }}, {{ ev.lng?.toFixed(4) }}</span>
-            </td>
-            <td>
-              <span class="tag" v-for="t in ev.tags" :key="t">{{ t }}</span>
-            </td>
-            <td style="font-size:13px;color:#666">{{ ev.time }}</td>
-            <td>
-              <span :class="ev.active ? 'badge badge-active' : 'badge badge-inactive'">
-                {{ ev.active ? '✅ 啟用' : '⏸ 停用' }}
-              </span>
-            </td>
-            <td>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button class="btn btn-warning btn-sm" @click="openEdit(ev)">編輯</button>
-                <button class="btn btn-sm" :style="ev.active ? 'background:#ff4d4f;color:white' : 'background:#52c41a;color:white'"
-                  @click="toggleEvent(ev)">
-                  {{ ev.active ? '停用' : '啟用' }}
-                </button>
-                <button class="btn btn-danger btn-sm" @click="confirmDelete(ev)">刪除</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    </div>
-
-    <!-- 組隊審核 -->
+    <!-- 組隊審核（預設主畫面，與 App 社群揪團即時同步） -->
     <div v-show="tab==='meetups'">
       <div class="card">
         <div class="card-header">
-          <h2>👥 組隊審核</h2>
-          <select v-model="meetupFilter" @change="fetchMeetups" style="padding:6px 10px;border-radius:8px;border:1px solid #d9d9d9">
-            <option value="pending">待審核</option>
-            <option value="approved">已核准</option>
-            <option value="rejected">已拒絕</option>
-            <option value="cancelled">已取消</option>
-            <option value="all">全部</option>
-          </select>
+          <h2>👥 組隊審核（每 15 秒自動同步）</h2>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn-primary btn-sm" @click="fetchMeetups">🔄 立即重整</button>
+            <select v-model="meetupFilter" @change="fetchMeetups" style="padding:6px 10px;border-radius:8px;border:1px solid #d9d9d9">
+              <option value="pending">待審核</option>
+              <option value="approved">已核准</option>
+              <option value="rejected">已拒絕</option>
+              <option value="cancelled">已取消</option>
+              <option value="all">全部</option>
+            </select>
+          </div>
         </div>
 
         <div v-if="loadingMeetups" class="loading">載入中...</div>
@@ -284,7 +211,7 @@
               </td>
               <td style="font-size:13px">{{ m.member_count }} / {{ m.max_people }}</td>
               <td>
-                <span :class="'badge badge-' + m.status">{{ statusLabel[m.status] }}</span>
+                <span :class="'badge badge-' + m.status">{{ statusLabel[m.status] || m.status }}</span>
                 <div v-if="m.reject_reason" style="font-size:11px;color:#ff4d4f;margin-top:4px">{{ m.reject_reason }}</div>
               </td>
               <td>
@@ -295,6 +222,80 @@
                     @click="rejectMeetup(m)">拒絕</button>
                   <button class="btn btn-warning btn-sm" v-if="m.status==='approved'"
                     @click="cancelMeetup(m)">下架</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 活動 / 店家（選用） -->
+    <div v-show="tab==='events'">
+      <div class="stats">
+        <div class="stat-card">
+          <div class="stat-num">{{ events.length }}</div>
+          <div class="stat-label">總活動數</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-num" style="color:#52c41a">{{ activeCount }}</div>
+          <div class="stat-label">啟用中</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-num" style="color:#ff4d4f">{{ inactiveCount }}</div>
+          <div class="stat-label">已停用</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>🎯 活動 / 店家管理</h2>
+          <button class="btn btn-primary" @click="openCreate">＋ 新增活動</button>
+        </div>
+
+        <div v-if="loading" class="loading">載入中...</div>
+        <div v-else-if="events.length === 0" class="empty">
+          還沒有任何活動，點擊「新增活動」開始！
+        </div>
+
+        <table v-else>
+          <thead>
+            <tr>
+              <th>活動名稱</th>
+              <th>位置</th>
+              <th>標籤</th>
+              <th>時間</th>
+              <th>狀態</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="ev in events" :key="ev.id">
+              <td>
+                <div style="font-weight:500">{{ ev.title }}</div>
+                <div style="color:#aaa;font-size:12px;margin-top:2px">{{ ev.description?.slice(0,40) }}...</div>
+              </td>
+              <td style="color:#888;font-size:13px">
+                📍 {{ ev.location }}<br>
+                <span style="font-size:11px">{{ ev.lat?.toFixed(4) }}, {{ ev.lng?.toFixed(4) }}</span>
+              </td>
+              <td>
+                <span class="tag" v-for="t in ev.tags" :key="t">{{ t }}</span>
+              </td>
+              <td style="font-size:13px;color:#666">{{ ev.time }}</td>
+              <td>
+                <span :class="ev.active ? 'badge badge-active' : 'badge badge-inactive'">
+                  {{ ev.active ? '✅ 啟用' : '⏸ 停用' }}
+                </span>
+              </td>
+              <td>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn btn-warning btn-sm" @click="openEdit(ev)">編輯</button>
+                  <button class="btn btn-sm" :style="ev.active ? 'background:#ff4d4f;color:white' : 'background:#52c41a;color:white'"
+                    @click="toggleEvent(ev)">
+                    {{ ev.active ? '停用' : '啟用' }}
+                  </button>
+                  <button class="btn btn-danger btn-sm" @click="confirmDelete(ev)">刪除</button>
                 </div>
               </td>
             </tr>
@@ -342,8 +343,8 @@
           <input v-model="form.time" placeholder="例：Daily, 10:00 AM - 10:00 PM" />
         </div>
         <div class="form-group">
-          <label>標籤（逗號分隔，支援天氣與交通權重）</label>
-          <input v-model="form.tagsInput" placeholder="例：rainy, indoor, mrt, food（晴天請填 sunny, outdoor）" />
+          <label>標籤（逗號分隔）</label>
+          <input v-model="form.tagsInput" placeholder="例：rainy, indoor, mrt, food" />
         </div>
         <div class="form-group">
           <label>圖片 URL</label>
@@ -372,15 +373,14 @@
 </div>
 
 <script>
-const { createApp, ref, computed, onMounted } = Vue;
+const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
 
-// ===== 換成你的 Render URL =====
 const API_BASE = 'https://tpdgt.onrender.com';
 
 createApp({
   setup() {
     const events    = ref([]);
-    const loading   = ref(true);
+    const loading   = ref(false);
     const showModal = ref(false);
     const saving    = ref(false);
     const editingId = ref(null);
@@ -389,12 +389,13 @@ createApp({
     // ===== 管理員登入 / 組隊審核 =====
     const adminKey  = ref(localStorage.getItem('taipei_admin_key') || '');
     const keyInput  = ref('');
-    const tab       = ref('events');
+    const tab       = ref('meetups');
     const meetups   = ref([]);
     const meetupFilter   = ref('pending');
     const loadingMeetups = ref(false);
     const pendingCount   = ref(0);
     const statusLabel = { pending: '⏳ 待審核', approved: '✅ 已核准', rejected: '⛔ 已拒絕', cancelled: '🚫 已取消' };
+    let pollTimer = null;
 
     const form = ref({
       title: '', description: '', location: '',
@@ -406,7 +407,7 @@ createApp({
 
     const showToast = (msg) => {
       toastMsg.value = msg;
-      setTimeout(() => toastMsg.value = '', 2500);
+      setTimeout(() => toastMsg.value = '', 3000);
     };
 
     const adminHeaders = () => ({ 'Content-Type': 'application/json', 'x-admin-key': adminKey.value });
@@ -421,11 +422,10 @@ createApp({
       adminKey.value = keyInput.value.trim();
       localStorage.setItem('taipei_admin_key', adminKey.value);
       keyInput.value = '';
-      fetchEvents();
       fetchMeetups();
+      fetchEvents();
     };
 
-    // 管理 API 共用：401 代表密碼錯誤，直接登出
     const adminFetch = async (path, method = 'GET', body) => {
       const r = await fetch(`${API_BASE}${path}`, {
         method,
@@ -437,21 +437,34 @@ createApp({
         showToast('❌ 管理員密碼錯誤，請重新登入');
         return null;
       }
-      return r.json();
+      if (r.status === 503) {
+        showToast('⚠️ Render 後端尚未設定 ADMIN_KEY 環境變數');
+        return null;
+      }
+      const j = await r.json().catch(() => null);
+      if (!r.ok && j?.message) {
+        showToast('❌ ' + j.message);
+      }
+      return j;
     };
 
-    const formatTime = (iso) =>
-      new Date(iso).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+    const formatTime = (iso) => {
+      if (!iso) return '—';
+      return new Date(iso).toLocaleString('zh-TW', {
+        month: 'numeric', day: 'numeric', weekday: 'short',
+        hour: '2-digit', minute: '2-digit', hour12: false
+      });
+    };
 
     const refreshPendingCount = async () => {
       try {
         const j = await adminFetch('/api/admin/meetups?status=pending');
         if (j?.success) pendingCount.value = j.data.length;
-      } catch (e) { /* 忽略，下次再更新 */ }
+      } catch (e) {}
     };
 
-    const fetchMeetups = async () => {
-      loadingMeetups.value = true;
+    const fetchMeetups = async (silent = false) => {
+      if (!silent) loadingMeetups.value = true;
       try {
         const j = await adminFetch(`/api/admin/meetups?status=${meetupFilter.value}`);
         if (j?.success) {
@@ -460,16 +473,15 @@ createApp({
           else refreshPendingCount();
         }
       } catch (e) {
-        showToast('❌ 無法讀取組隊');
+        if (!silent) showToast('❌ 無法連線至後端 API，請檢查網路');
       } finally {
-        loadingMeetups.value = false;
+        if (!silent) loadingMeetups.value = false;
       }
     };
 
     const approveMeetup = async (m) => {
       const j = await adminFetch(`/api/admin/meetups/${m.id}/approve`, 'PATCH');
-      if (j?.success) { showToast('✅ 已核准'); fetchMeetups(); }
-      else if (j) showToast('❌ ' + (j.message || '操作失敗'));
+      if (j?.success) { showToast('✅ 已核准並同步上架至 App 地圖'); fetchMeetups(); }
     };
 
     const rejectMeetup = async (m) => {
@@ -477,38 +489,32 @@ createApp({
       if (reason === null) return;
       const j = await adminFetch(`/api/admin/meetups/${m.id}/reject`, 'PATCH', { reason });
       if (j?.success) { showToast('⛔ 已拒絕'); fetchMeetups(); }
-      else if (j) showToast('❌ ' + (j.message || '操作失敗'));
     };
 
     const cancelMeetup = async (m) => {
       if (!confirm(`確定要下架「${m.title}」嗎？已加入的人會看不到它。`)) return;
       const j = await adminFetch(`/api/admin/meetups/${m.id}/cancel`, 'PATCH');
       if (j?.success) { showToast('🚫 已下架'); fetchMeetups(); }
-      else if (j) showToast('❌ ' + (j.message || '操作失敗'));
     };
 
-    // 讀取所有活動
     const fetchEvents = async () => {
       loading.value = true;
       try {
         const r = await fetch(`${API_BASE}/api/events`);
         const j = await r.json();
-        events.value = j.data || [];
+        if (j.success) events.value = j.data || [];
       } catch (e) {
-        showToast('❌ 無法連線到後端，請確認 API 網址');
       } finally {
         loading.value = false;
       }
     };
 
-    // 開啟新增 Modal
     const openCreate = () => {
       editingId.value = null;
       form.value = { title:'', description:'', location:'', lat:'', lng:'', time:'', tagsInput:'', image:'', active:true };
       showModal.value = true;
     };
 
-    // 開啟編輯 Modal
     const openEdit = (ev) => {
       editingId.value = ev.id;
       form.value = {
@@ -527,7 +533,6 @@ createApp({
 
     const closeModal = () => { showModal.value = false; };
 
-    // 儲存（新增或更新）
     const saveEvent = async () => {
       if (!form.value.title || !form.value.lat || !form.value.lng) {
         showToast('⚠️ 請填寫名稱、緯度、經度');
@@ -557,7 +562,7 @@ createApp({
           closeModal();
           fetchEvents();
         } else {
-          showToast('❌ 儲存失敗');
+          showToast('❌ ' + (j.message || '儲存失敗'));
         }
       } catch (e) {
         showToast('❌ 網路錯誤');
@@ -566,7 +571,6 @@ createApp({
       }
     };
 
-    // 切換啟用狀態
     const toggleEvent = async (ev) => {
       try {
         const r = await fetch(`${API_BASE}/api/events/${ev.id}/toggle`, { method: 'PATCH', headers: adminHeaders() });
@@ -580,7 +584,6 @@ createApp({
       }
     };
 
-    // 刪除活動
     const confirmDelete = async (ev) => {
       if (!confirm(`確定要刪除「${ev.title}」嗎？`)) return;
       try {
@@ -596,7 +599,19 @@ createApp({
     };
 
     onMounted(() => {
-      if (adminKey.value) { fetchEvents(); fetchMeetups(); }
+      if (adminKey.value) {
+        fetchMeetups();
+        fetchEvents();
+      }
+      pollTimer = setInterval(() => {
+        if (adminKey.value && tab.value === 'meetups') {
+          fetchMeetups(true);
+        }
+      }, 15000);
+    });
+
+    onUnmounted(() => {
+      if (pollTimer) clearInterval(pollTimer);
     });
 
     return {

@@ -1,12 +1,8 @@
 /**
- * bus.js - 公車路線與即時位置（台北市＋新北市）
- *
- * 設計重點：
- * - TDX 金鑰只放在後端環境變數（TDX_CLIENT_ID / TDX_CLIENT_SECRET），手機端拿不到
- * - 路線清單快取 12 小時；失敗時沿用舊資料
- * - 即時位置「有人問才抓」：同一條路線 15 秒內不管多少人要，只打 TDX 一次；
- *   同時間的重複請求共用同一個進行中的請求
- * - 每個 IP 每分鐘最多 60 次，避免被拿來洗你的 TDX 額度
+ * bus.js - 公車路線、即時位置與站牌到站時間（台北市＋新北市）
+ * - 嚴格比對 RouteName.Zh_tw（去空白後完全一致），避免 307 混入 307西藏
+ * - 支援 city=Taipei | NewTaipei | ALL（跨雙北自動合併去重）
+ * - 新增 GET /api/bus/stops?route=307（回傳去/返程站牌座標與即時預估到站）
  */
 
 const TDX_BASE  = 'https://tdx.transportdata.tw/api/basic';
@@ -15,12 +11,14 @@ const TDX_TOKEN = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/
 const CITIES = ['Taipei', 'NewTaipei'];
 
 const ROUTES_TTL_MS = 12 * 3600 * 1000;
+const STOPS_TTL_MS  = 30 * 60 * 1000;
 const LIVE_TTL_MS   = 15 * 1000;
-const LIVE_STALE_MS = 90 * 1000;    // TDX 失敗時，最多沿用這麼舊的位置
+const LIVE_STALE_MS = 90 * 1000;
 const MAX_LIVE_KEYS = 200;
 const MAX_BUSES     = 120;
 
 const ROUTE_NAME_RE = /^[0-9A-Za-z\u4e00-\u9fff()（）\-]{1,24}$/;
+const normRoute = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
 
 // ───────── TDX 存取 ─────────
 let token = { value: null, exp: 0 };
@@ -99,27 +97,35 @@ async function getRoutes() {
   try {
     return await routesInflight;
   } catch (e) {
-    if (routesCache.data) return routesCache;     // 失敗就沿用舊的
+    if (routesCache.data) return routesCache;
     throw e;
   }
 }
 
-// ───────── 即時位置 ─────────
-const live = new Map();     // key -> { data, at, inflight }
+// ───────── 即時位置（嚴格比對路線名＋跨雙北合併去重）─────────
+const live = new Map();
 
-function normalizeBuses(rows) {
+function normalizeBuses(rows, targetRoute) {
+  const want = normRoute(targetRoute);
+  const seen = new Set();
   const out = [];
   for (const b of rows) {
+    if (want && normRoute(b?.RouteName?.Zh_tw) !== want) continue;
     const lat = b?.BusPosition?.PositionLat;
     const lng = b?.BusPosition?.PositionLon;
     if (typeof lat !== 'number' || typeof lng !== 'number') continue;
-    if (b.DutyStatus === 2) continue;                       // 2 = 已下班
+    if (b.DutyStatus === 2) continue;
+    const plate = String(b.PlateNumb || '');
+    const dir = b.Direction === 1 ? 1 : 0;
+    const dedupKey = plate ? `${plate}:${dir}` : `${lat},${lng}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
     out.push({
-      id: String(b.PlateNumb || ''),
-      d:  b.Direction === 1 ? 1 : 0,                         // 0 去程 / 1 返程
+      id: plate,
+      d:  dir,
       lat, lng,
-      h:  Math.round(b.Azimuth ?? b.Bearing ?? 0),           // 方位角
-      v:  Math.round(b.Speed ?? 0),                          // km/h
+      h:  Math.round(b.Azimuth ?? b.Bearing ?? 0),
+      v:  Math.round(b.Speed ?? 0),
       t:  b.GPSTime || b.SrcUpdateTime || null,
     });
     if (out.length >= MAX_BUSES) break;
@@ -127,8 +133,9 @@ function normalizeBuses(rows) {
   return out;
 }
 
-async function getLive(city, route) {
-  const key = `${city}:${route}`;
+async function getLive(cityParam, route) {
+  const cities = CITIES.includes(cityParam) ? [cityParam] : CITIES;
+  const key = `${cities.join('+')}:${normRoute(route)}`;
   let e = live.get(key);
   const now = Date.now();
 
@@ -144,8 +151,12 @@ async function getLive(city, route) {
   }
 
   if (!e.inflight) {
-    e.inflight = tdx(`/v2/Bus/RealTimeByFrequency/City/${city}/${encodeURIComponent(route)}?$format=JSON`)
-      .then(rows => { e.data = normalizeBuses(rows); e.at = Date.now(); })
+    e.inflight = Promise.all(
+      cities.map(c =>
+        tdx(`/v2/Bus/RealTimeByFrequency/City/${c}/${encodeURIComponent(route)}?$format=JSON`).catch(() => [])
+      )
+    )
+      .then(lists => { e.data = normalizeBuses(lists.flat(), route); e.at = Date.now(); })
       .finally(() => { e.inflight = null; });
   }
 
@@ -156,6 +167,75 @@ async function getLive(city, route) {
     throw err;
   }
   return { buses: e.data, fetchedAt: e.at };
+}
+
+// ───────── 去返程站牌與即時到站時間 ─────────
+const stopsCache = new Map();
+
+function formatEtaLabel(stopStatus, estimateTime) {
+  if (stopStatus === 0 && typeof estimateTime === 'number') {
+    return estimateTime <= 60 ? '即將進站' : `${Math.round(estimateTime / 60)} 分鐘`;
+  }
+  if (stopStatus === 2) return '交管不停靠';
+  if (stopStatus === 3) return '末班已過';
+  if (stopStatus === 4) return '今日未營運';
+  return '尚未發車';
+}
+
+async function getStopsWithEta(cityParam, route) {
+  const cities = CITIES.includes(cityParam) ? [cityParam] : CITIES;
+  const want = normRoute(route);
+  const cacheKey = `${cities.join('+')}:${want}`;
+
+  let entry = stopsCache.get(cacheKey);
+  if (!entry || Date.now() - entry.at >= STOPS_TTL_MS) {
+    const rawLists = await Promise.all(
+      cities.map(c =>
+        tdx(`/v2/Bus/StopOfRoute/City/${c}/${encodeURIComponent(route)}?$format=JSON`)
+          .then(rows => rows.map(r => ({ city: c, r })))
+          .catch(() => [])
+      )
+    );
+    const seen = new Set();
+    const matchedCities = new Set();
+    const baseStops = [];
+    for (const { city, r } of rawLists.flat()) {
+      if (normRoute(r?.RouteName?.Zh_tw) !== want) continue;
+      matchedCities.add(city);
+      const dir = r.Direction === 1 ? 1 : 0;
+      for (const s of r.Stops || []) {
+        const lat = Number(s?.StopPosition?.PositionLat);
+        const lng = Number(s?.StopPosition?.PositionLon);
+        const name = s?.StopName?.Zh_tw || '';
+        if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+        const uidKey = `${s.StopUID || name}-${dir}`;
+        if (seen.has(uidKey)) continue;
+        seen.add(uidKey);
+        baseStops.push({ uid: s.StopUID || uidKey, uidKey, name, lat, lng, d: dir, seq: Number(s.StopSequence || 0) });
+      }
+    }
+    entry = { at: Date.now(), stops: baseStops, cities: [...matchedCities] };
+    if (baseStops.length > 0) stopsCache.set(cacheKey, entry);
+  }
+
+  if (!entry.stops.length) return [];
+
+  const etaLists = await Promise.all(
+    entry.cities.map(c =>
+      tdx(`/v2/Bus/EstimatedTimeOfArrival/City/${c}/${encodeURIComponent(route)}?$format=JSON`).catch(() => [])
+    )
+  );
+  const etaMap = new Map();
+  for (const e of etaLists.flat()) {
+    if (normRoute(e?.RouteName?.Zh_tw) !== want) continue;
+    const key = `${e.StopUID || e.StopName?.Zh_tw}-${e.Direction ?? 0}`;
+    if (!etaMap.has(key)) etaMap.set(key, formatEtaLabel(e.StopStatus, e.EstimateTime));
+  }
+
+  return entry.stops.map(({ uidKey, ...rest }) => ({
+    ...rest,
+    eta: etaMap.get(uidKey) || '尚未發車',
+  }));
 }
 
 // ───────── 簡易限流（每 IP 每分鐘）─────────
@@ -188,7 +268,6 @@ function mountBus(app, { fail }) {
     return fail(res, 502, 'Bus data is temporarily unavailable');
   };
 
-  // GET /api/bus/routes → [{ n: 路線名, c: 縣市, f: 起站, t: 迄站 }]
   app.get('/api/bus/routes', rateLimit(30), async (req, res) => {
     try {
       const { data, at } = await getRoutes();
@@ -197,12 +276,12 @@ function mountBus(app, { fail }) {
     } catch (e) { upstreamError(res, e); }
   });
 
-  // GET /api/bus/live?city=Taipei&route=905
+  // GET /api/bus/live?route=307（不帶 city 或帶 city=ALL 自動跨雙北查詢）
   app.get('/api/bus/live', rateLimit(60), async (req, res) => {
-    const city  = String(req.query.city || '');
-    const route = String(req.query.route || '');
-    if (!CITIES.includes(city))      return fail(res, 400, 'city must be Taipei or NewTaipei');
-    if (!ROUTE_NAME_RE.test(route))  return fail(res, 400, 'Invalid route name');
+    const city  = String(req.query.city || 'ALL');
+    const route = String(req.query.route || '').trim();
+    if (city !== 'ALL' && !CITIES.includes(city)) return fail(res, 400, 'city must be Taipei, NewTaipei, or ALL');
+    if (!ROUTE_NAME_RE.test(route)) return fail(res, 400, 'Invalid route name');
     try {
       const { buses, fetchedAt, stale } = await getLive(city, route);
       res.json({
@@ -211,7 +290,19 @@ function mountBus(app, { fail }) {
       });
     } catch (e) { upstreamError(res, e); }
   });
+
+  // GET /api/bus/stops?route=307（跨雙北去返程站牌＋預估到站時間）
+  app.get('/api/bus/stops', rateLimit(60), async (req, res) => {
+    const city  = String(req.query.city || 'ALL');
+    const route = String(req.query.route || '').trim();
+    if (city !== 'ALL' && !CITIES.includes(city)) return fail(res, 400, 'city must be Taipei, NewTaipei, or ALL');
+    if (!ROUTE_NAME_RE.test(route)) return fail(res, 400, 'Invalid route name');
+    try {
+      const stops = await getStopsWithEta(city, route);
+      res.json({ success: true, data: { stops } });
+    } catch (e) { upstreamError(res, e); }
+  });
 }
 
 module.exports = mountBus;
-module.exports._internals = { normalizeBuses, getLive, getRoutes, ROUTE_NAME_RE };
+module.exports._internals = { normalizeBuses, getLive, getRoutes, getStopsWithEta, ROUTE_NAME_RE };

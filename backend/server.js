@@ -167,13 +167,135 @@ app.post('/api/auth/google', async (req, res) => {
 });
 
 // ============================================================
-// 永久儲存使用者的 KNN 偏好權重與足跡（跨裝置雲端同步）
+// 基本帳號密碼註冊 / 登入（使用 Node 內建 crypto.scryptSync）
+// ============================================================
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function formatPublicUser(row, fallbackProvider = 'local') {
+  return {
+    id: row.id,
+    user_key: row.user_key || '',
+    google_sub: row.google_sub || undefined,
+    name: row.display_name || row.user_key || '台北探索者',
+    email: row.email || '',
+    avatar: row.avatar_url || '',
+    knn_prefs: row.knn_prefs || {},
+    swipe_count: row.swipe_count || 0,
+    visit_history: Array.isArray(row.visit_history) ? row.visit_history : [],
+    provider: row.auth_provider || fallbackProvider,
+  };
+}
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const rawKey = cleanText(b.user_key || b.username || b.email || '', 64);
+    const password = typeof b.password === 'string' ? b.password : '';
+    const displayName = cleanText(b.display_name || b.name || rawKey, 40) || rawKey;
+    const email = cleanText(b.email || (rawKey.includes('@') ? rawKey : ''), 120) || null;
+
+    if (!rawKey || rawKey.length < 2) {
+      return fail(res, 400, '帳號至少需 2 個字元');
+    }
+    if (password.length < 4) {
+      return fail(res, 400, '密碼至少需 4 碼');
+    }
+
+    const { data: existing, error: findErr } = await supabase
+      .from('app_users')
+      .select('id')
+      .eq('user_key', rawKey)
+      .maybeSingle();
+    if (findErr) throw findErr;
+    if (existing) {
+      return fail(res, 409, '此帳號已被註冊，請直接登入或更換帳號');
+    }
+
+    const { data: created, error: insErr } = await supabase
+      .from('app_users')
+      .insert([{
+        user_key: rawKey,
+        password_hash: hashPassword(password),
+        auth_provider: 'local',
+        display_name: displayName,
+        email,
+        knn_prefs: {},
+        swipe_count: 0,
+        visit_history: [],
+        last_login_at: new Date().toISOString(),
+      }])
+      .select('*')
+      .single();
+
+    if (insErr) throw insErr;
+    return res.status(201).json({
+      success: true,
+      user: formatPublicUser(created, 'local'),
+    });
+  } catch (e) {
+    serverError(res, e, 'POST /api/auth/register');
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const rawKey = cleanText(b.user_key || b.username || b.email || '', 64);
+    const password = typeof b.password === 'string' ? b.password : '';
+
+    if (!rawKey || !password) {
+      return fail(res, 400, '請輸入帳號與密碼');
+    }
+
+    const { data: user, error: findErr } = await supabase
+      .from('app_users')
+      .select('*')
+      .eq('user_key', rawKey)
+      .maybeSingle();
+    if (findErr) throw findErr;
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      return fail(res, 401, '帳號或密碼錯誤');
+    }
+
+    await supabase
+      .from('app_users')
+      .update({ last_login_at: new Date().toISOString() })
+      .eq('id', user.id);
+
+    return res.json({
+      success: true,
+      user: formatPublicUser(user, 'local'),
+    });
+  } catch (e) {
+    serverError(res, e, 'POST /api/auth/login');
+  }
+});
+
+// ============================================================
+// 永久儲存使用者的 KNN 偏好權重與足跡（同時支援 Google / 帳密 / 訪客裝置）
 // ============================================================
 app.post('/api/user/knn-sync', async (req, res) => {
   try {
-    const { google_sub, knn_prefs, swipe_count, visit_history } = req.body || {};
-    if (!google_sub || typeof google_sub !== 'string') {
-      return fail(res, 400, 'Missing google_sub');
+    const { google_sub, user_key, knn_prefs, swipe_count, visit_history } = req.body || {};
+    const hasSub = typeof google_sub === 'string' && google_sub.trim().length > 0;
+    const hasKey = typeof user_key === 'string' && user_key.trim().length > 0;
+
+    if (!hasSub && !hasKey) {
+      return fail(res, 400, 'Missing google_sub or user_key');
     }
 
     const updates = {
@@ -189,14 +311,37 @@ app.post('/api/user/knn-sync', async (req, res) => {
       updates.visit_history = visit_history.slice(0, 50);
     }
 
-    const { data, error } = await supabase
-      .from('app_users')
-      .update(updates)
-      .eq('google_sub', google_sub)
+    let query = supabase.from('app_users').update(updates);
+    if (hasSub) {
+      query = query.eq('google_sub', google_sub.trim());
+    } else {
+      query = query.eq('user_key', user_key.trim());
+    }
+
+    const { data, error } = await query
       .select('id, knn_prefs, swipe_count')
       .maybeSingle();
-
     if (error) throw error;
+
+    // 若是首次滑卡的訪客裝置（資料庫還沒有這筆 user_key），自動建檔保存
+    if (!data && hasKey && !hasSub) {
+      const { data: created, error: insErr } = await supabase
+        .from('app_users')
+        .insert([{
+          user_key: user_key.trim(),
+          display_name: '訪客旅人',
+          auth_provider: 'guest',
+          knn_prefs: updates.knn_prefs || {},
+          swipe_count: updates.swipe_count || 0,
+          visit_history: updates.visit_history || [],
+          last_login_at: updates.last_login_at,
+        }])
+        .select('id, knn_prefs, swipe_count')
+        .maybeSingle();
+      if (insErr) throw insErr;
+      return res.json({ success: true, data: created });
+    }
+
     return res.json({ success: true, data });
   } catch (e) {
     serverError(res, e, 'POST /api/user/knn-sync');

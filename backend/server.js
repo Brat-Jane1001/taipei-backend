@@ -729,7 +729,7 @@ function toPublicMeetup(row, deviceId, joinedIds) {
   const { host_id, meetup_members, ...rest } = row;
   return {
     ...rest,
-    member_count: meetup_members?.[0]?.count ?? 0,
+    member_count: (meetup_members?.[0]?.count ?? 0) + 1,
     is_host: !!deviceId && host_id === deviceId,
     joined:  joinedIds.has(row.id),
   };
@@ -889,7 +889,10 @@ app.post('/api/meetups/:id/join', requireDevice, async (req, res) => {
       const [status, message] = map[data.code] || [400, 'Could not join'];
       return fail(res, status, message);
     }
-    res.json({ success: true, data: { member_count: data.member_count, joined: true } });
+    res.json({
+      success: true,
+      data: { member_count: (Number(data.member_count) || 0) + 1, joined: true },
+    });
   } catch (e) { serverError(res, e, 'POST /api/meetups/:id/join'); }
 });
 
@@ -947,7 +950,7 @@ app.get('/api/admin/meetups', requireAdmin, async (req, res) => {
       success: true,
       data: data.map(r => {
         const { host_id, meetup_members, ...rest } = r;
-        return { ...rest, member_count: meetup_members?.[0]?.count ?? 0 };
+        return { ...rest, member_count: (meetup_members?.[0]?.count ?? 0) + 1 };
       }),
     });
   } catch (e) { serverError(res, e, 'GET /api/admin/meetups'); }
